@@ -264,16 +264,14 @@ async def manual_date(
 ):
     text = (message.text or "").strip()
 
-    parsed = parse_date_period(text)
-
-    if not parsed:
+    try:
+        start, end = parse_date_period(text)
+    except ValueError:
         await message.answer(
             "Введи дату или период в формате ДД.ММ-ДД.ММ, "
-            "например 10.11-15.11."
+            "например 10.12-15.12."
         )
         return
-
-    start, end = parsed
 
     valid, error = validate_date_period(start, end)
 
@@ -303,16 +301,14 @@ async def manual_time(
 ):
     text = (message.text or "").strip()
 
-    parsed = parse_time_period(text)
-
-    if not parsed:
+    try:
+        start, end = parse_time_period(text)
+    except ValueError:
         await message.answer(
             "Введи время в формате ЧЧ:ММ-ЧЧ:ММ, "
             "например 14:00-18:00."
         )
         return
-
-    start, end = parsed
 
     normalized_period = (
         f"{start.strftime('%H:%M')}-"
@@ -342,10 +338,15 @@ async def custom_duration(
 ):
     value = (message.text or "").strip()
 
-    if (
-        not value.isdigit()
-        or not 1 <= int(value) <= 1440
-    ):
+    try:
+        duration = int(value)
+    except ValueError:
+        await message.answer(
+            "Введи целое число минут от 1 до 1440."
+        )
+        return
+
+    if not 1 <= duration <= 1440:
         await message.answer(
             "Введи целое число минут от 1 до 1440."
         )
@@ -354,7 +355,7 @@ async def custom_duration(
     await validate_and_search(
         message,
         state,
-        int(value),
+        duration,
         initiator_telegram_user_id=message.from_user.id,
     )
 

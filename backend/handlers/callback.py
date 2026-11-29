@@ -369,6 +369,14 @@ async def choose_slot(
         await state.clear()
         return
 
+    if start <= datetime.now(start.tzinfo):
+        await callback.message.answer(
+            "Этот вариант уже устарел. Начни поиск заново.",
+            reply_markup=main_menu,
+        )
+        await state.clear()
+        return
+
     await state.update_data(selected_slot=selected)
     await state.set_state(Meeting.confirming_invitation)
 

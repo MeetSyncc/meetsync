@@ -34,15 +34,21 @@ def parse_date_period(value: str) -> tuple[date, date]:
     today = date.today()
 
     def parse_one(part: str, year: int) -> date:
-        formats = ("%d.%m.%Y", "%d.%m")
-        for fmt in formats:
+        part = part.strip()
+
+        for fmt in ("%d.%m.%Y", "%d.%m"):
             try:
-                parsed = datetime.strptime(part, fmt).date()
                 if fmt == "%d.%m":
-                    parsed = parsed.replace(year=year)
-                return parsed
+                    return datetime.strptime(
+                        f"{part}.{year}",
+                        "%d.%m.%Y",
+                    ).date()
+
+                return datetime.strptime(part, fmt).date()
+
             except ValueError:
                 continue
+
         raise ValueError(f"Не удалось распознать дату: {part}")
 
     start = parse_one(parts[0], today.year)
@@ -381,7 +387,10 @@ async def send_invitations(
 
     if start.tzinfo is None or end.tzinfo is None:
         raise ValueError("Время встречи должно содержать часовой пояс.")
-
+    if start <= datetime.now(start.tzinfo):
+        raise ValueError(
+            "Выбранное время уже прошло. Повтори поиск."
+        )
     if end <= start:
         raise ValueError("Окончание встречи должно быть позже начала.")
 
