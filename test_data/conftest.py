@@ -2,7 +2,7 @@ import os
 import sys
 import uuid
 from pathlib import Path
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from unittest.mock import AsyncMock
 from types import SimpleNamespace
 import pytest
@@ -12,8 +12,8 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 from openpyxl import load_workbook
 
-ROOT=Path(__file__).resolve().parents[2]
-for p in (ROOT/'backend',ROOT/'databases',ROOT/'MeetSync-LLM'/'src'):
+ROOT=Path(__file__).resolve().parents[1]
+for p in (ROOT, ROOT/'backend', ROOT/'databases'):
     sys.path.insert(0,str(p))
 # Prevent accidental use of dotenv credentials in tests.
 os.environ['PYTHON_DOTENV_DISABLED']='1'
@@ -89,12 +89,18 @@ def seeded(db,workbook):
 def frozen(monkeypatch):
     from services import meeting
     from handlers import callback
-    class FixedDate(date):
+    class DateMeta(type):
+        def __instancecheck__(cls, obj): return isinstance(obj, date)
+    class DatetimeMeta(type):
+        def __instancecheck__(cls, obj): return isinstance(obj, datetime)
+    class FixedDate(date, metaclass=DateMeta):
         @classmethod
         def today(cls): return cls(2026,11,12)
-    class FixedDatetime(datetime):
+    class FixedDatetime(datetime, metaclass=DatetimeMeta):
         @classmethod
-        def now(cls,tz=None): return cls(2026,11,12,12,tzinfo=tz)
+        def now(cls,tz=None):
+            instant = cls(2026,11,12,9,tzinfo=timezone.utc)
+            return instant.astimezone(tz) if tz else instant.astimezone().replace(tzinfo=None)
     monkeypatch.setattr(meeting,'date',FixedDate)
     monkeypatch.setattr(meeting,'datetime',FixedDatetime)
     monkeypatch.setattr(callback,'date',FixedDate)
@@ -102,14 +108,15 @@ def frozen(monkeypatch):
 
 @pytest.fixture
 def message():
-    m=SimpleNamespace(text='',from_user=SimpleNamespace(id=512345678,username='anya'))
+    m=SimpleNamespace(text='',from_user=SimpleNamespace(id=512345678,username='anya_test'), chat=SimpleNamespace(id=512345678,type='private'), bot=SimpleNamespace(send_message=AsyncMock()))
     m.answer=AsyncMock(return_value=SimpleNamespace(delete=AsyncMock()))
     m.edit_text=AsyncMock()
+    m.edit_reply_markup=AsyncMock()
     return m
 
 @pytest.fixture
 def callback(message):
-    return SimpleNamespace(answer=AsyncMock(),message=message,data='',from_user=message.from_user)
+    return SimpleNamespace(answer=AsyncMock(),message=message,data='',from_user=message.from_user,bot=message.bot)
 
 @pytest.fixture
 async def state():
