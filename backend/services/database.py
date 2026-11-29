@@ -1,7 +1,6 @@
 """Работа с PostgreSQL: пользователи, доступность, приватность и встречи."""
 
 from __future__ import annotations
-
 import logging
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
@@ -10,7 +9,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
 from psycopg.rows import dict_row
-
 from config import DATABASE_URL
 
 
@@ -862,7 +860,119 @@ def get_intervals_by_usernames(
                     "meetings": meetings_by_user[user_id],
                 }
 
-    return result
+        if range_end is None:
+            range_end = datetime.max.replace(
+                tzinfo=timezone.utc
+            )
+
+        interval_rows = conn.execute(
+            """
+            SELECT
+                user_id,
+                day,
+                start_time::text AS start_time,
+                end_time::text AS end_time,
+                group_id
+            FROM intervals
+            WHERE user_id = ANY(%s)
+              AND (
+                    group_id IS NULL
+                    OR (
+                        group_id = %s
+                        AND user_id IN (
+                            SELECT user_id
+                            FROM group_memberships
+                            WHERE group_id = %s
+                              AND status = 'active'
+                        )
+                    )
+              )
+            ORDER BY user_id, day, start_time
+            """,
+            (
+                ids,
+                group["group_id"] if group else None,
+                group["group_id"] if group else None,
+            ),
+        ).fetchall()
+
+        exception_rows = conn.execute(
+            """
+            SELECT
+                user_id,
+                is_free,
+                start_datetime,
+                end_datetime
+            FROM availability_exceptions
+            WHERE user_id = ANY(%s)
+              AND start_datetime < %s
+              AND end_datetime > %s
+            ORDER BY user_id, start_datetime
+            """,
+            (
+                ids,
+                range_end,
+                range_start,
+            ),
+        ).fetchall()
+
+        meeting_rows = conn.execute(
+            """
+            SELECT
+                mp.user_id,
+                m.start_datetime,
+                m.start_datetime
+                    + make_interval(mins => m.duration_minutes)
+                    AS end_datetime
+            FROM meeting_participants mp
+            JOIN meetings m
+                ON m.meeting_id = mp.meeting_id
+            WHERE mp.user_id = ANY(%s)
+              AND mp.status <> 'declined'
+              AND m.status = 'confirmed'
+              AND m.start_datetime < %s
+              AND m.start_datetime
+                    + make_interval(mins => m.duration_minutes) > %s
+            ORDER BY mp.user_id, m.start_datetime
+            """,
+            (
+                ids,
+                range_end,
+                range_start,
+            ),
+        ).fetchall()
+
+    result = {}
+
+    for username, user in allowed.items():
+        user_id = user["user_id"]
+
+        result[username] = {
+            "user_id": user_id,
+            "timezone": user["timezone"],
+            "basic_privacy_type": user["basic_privacy_type"],
+            "intervals": [
+                dict(row)
+                for row in interval_rows
+                if row["user_id"] == user_id
+            ],
+            "exceptions": [
+                dict(row)
+                for row in exception_rows
+                if row["user_id"] == user_id
+            ],
+            "meetings": [
+                dict(row)
+                for row in meeting_rows
+                if row["user_id"] == user_id
+            ],
+        }
+
+    return {
+        "participants": result,
+        "access_denied": denied,
+        "initiator_timezone": initiator_timezone,
+    }
 
 
 def healthcheck() -> bool:

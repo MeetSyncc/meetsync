@@ -5,7 +5,6 @@ import logging
 import os
 from pathlib import Path
 from typing import Optional
-
 from dotenv import load_dotenv
 from meetsync_llm import AvailabilityParser, LLMResponse
 
@@ -22,10 +21,8 @@ _parser: Optional[AvailabilityParser] = None
 def get_parser() -> AvailabilityParser:
     """Возвращает единственный экземпляр LLM-парсера."""
     global _parser
-
     if _parser is None:
         api_key = os.getenv("GROQ_API_KEY")
-
         if not api_key:
             raise ValueError(
                 f"GROQ_API_KEY не найден. Проверь файл: "
@@ -33,7 +30,6 @@ def get_parser() -> AvailabilityParser:
             )
 
         _parser = AvailabilityParser(api_key=api_key)
-
     return _parser
 
 
