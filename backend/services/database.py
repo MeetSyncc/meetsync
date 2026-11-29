@@ -1,11 +1,15 @@
+
 from __future__ import annotations
+
 import logging
 from contextlib import contextmanager
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone, timedelta
 from typing import Any, Generator, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 import psycopg
 from psycopg.rows import dict_row
+
 from config import DATABASE_URL
 
 logger = logging.getLogger(__name__)
@@ -19,7 +23,6 @@ DAY_MAP = {
     "friday": 5,
     "saturday": 6,
     "sunday": 7,
-
     "понедельник": 1,
     "вторник": 2,
     "среда": 3,
@@ -27,7 +30,6 @@ DAY_MAP = {
     "пятница": 5,
     "суббота": 6,
     "воскресенье": 7,
-
     "пн": 1,
     "вт": 2,
     "ср": 3,
@@ -37,7 +39,9 @@ DAY_MAP = {
     "вс": 7,
 }
 
-DAY_NAMES = {value: key for key, value in DAY_MAP.items() if len(key) > 2}
+DAY_NAMES = {
+    value: key for key, value in DAY_MAP.items() if len(key) > 2
+}
 
 
 def normalize_day(value) -> Optional[int]:
@@ -66,9 +70,123 @@ def normalize_time(value) -> Optional[time]:
         return None
 
 
+def _parse_aware_datetime(value) -> datetime:
+    """Преобразует значение в datetime с обязательным часовым поясом."""
+
+    if isinstance(value, datetime):
+        result = value
+    else:
+        text = str(value).strip()
+
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+
+        try:
+            result = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(
+                "Некорректный формат даты и времени исключения."
+            ) from exc
+
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError(
+            "Дата и время исключения должны содержать часовой пояс."
+        )
+
+    return result
+
+
+def _normalize_exception(item: dict) -> tuple[bool, datetime, datetime]:
+    """Преобразует исключение из формата LLM или старого формата."""
+
+    if not isinstance(item, dict):
+        raise ValueError("Некорректный формат исключения.")
+
+    if "start_datetime" in item and "end_datetime" in item:
+        is_free = item.get("is_free")
+
+        if not isinstance(is_free, bool):
+            raise ValueError(
+                "В исключении отсутствует корректное значение is_free."
+            )
+
+        start_dt = _parse_aware_datetime(item["start_datetime"])
+        end_dt = _parse_aware_datetime(item["end_datetime"])
+
+    else:
+        date_value = item.get("date")
+        time_value = item.get("time") or {}
+
+        if not date_value or not isinstance(time_value, dict):
+            raise ValueError(
+                "Для исключения нужны конкретная дата и время."
+            )
+
+        try:
+            exception_date = date.fromisoformat(str(date_value))
+        except ValueError as exc:
+            raise ValueError(
+                "Дата должна иметь формат ГГГГ-ММ-ДД."
+            ) from exc
+
+        start_time = normalize_time(time_value.get("start_time"))
+        end_time = normalize_time(time_value.get("end_time"))
+
+        if start_time is None or end_time is None:
+            raise ValueError(
+                "Некорректный временной интервал исключения."
+            )
+
+        if start_time == end_time:
+            raise ValueError(
+                "Начало и окончание исключения не могут совпадать."
+            )
+
+        is_free = item.get("is_available")
+
+        if not isinstance(is_free, bool):
+            raise ValueError(
+                "Не указано значение доступности исключения."
+            )
+
+        timezone_name = item.get("timezone", "Europe/Moscow")
+
+        try:
+            user_tz = ZoneInfo(timezone_name)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(
+                f"Неизвестный часовой пояс: {timezone_name}"
+            ) from exc
+
+        start_dt = datetime.combine(
+            exception_date,
+            start_time,
+            tzinfo=user_tz,
+        )
+
+        end_date = exception_date
+
+        if end_time < start_time:
+            end_date += timedelta(days=1)
+
+        end_dt = datetime.combine(
+            end_date,
+            end_time,
+            tzinfo=user_tz,
+        )
+
+    if end_dt <= start_dt:
+        raise ValueError(
+            "Окончание исключения должно быть позже начала."
+        )
+
+    return is_free, start_dt, end_dt
+
+
 @contextmanager
 def get_connection() -> Generator[psycopg.Connection, None, None]:
     """Транзакция: commit при успехе, rollback при ошибке."""
+
     conn = psycopg.connect(
         DATABASE_URL,
         row_factory=dict_row,
@@ -124,6 +242,7 @@ def ensure_user(
     timezone: str = "Europe/Moscow",
 ) -> int:
     """Создаёт или обновляет пользователя. Возвращает user_id."""
+
     with get_connection() as conn:
         return _ensure_user(
             conn,
@@ -133,60 +252,137 @@ def ensure_user(
         )
 
 
-def save_availability(
-    telegram_user_id: int,
-    username: Optional[str],
+def _normalize_recurring_slots(
     recurring_slots: list[dict],
-    timezone: str = "Europe/Moscow",
-) -> int:
-    """
-    Сохраняет регулярную доступность пользователя.
-
-    Старые глобальные интервалы заменяются новыми.
-    Создание пользователя и обновление интервалов
-    выполняются в одной транзакции.
-    """
+) -> list[tuple[int, time, time]]:
+    """Поддерживает формат LLM и прежний формат расписания."""
 
     normalized_slots = []
 
     for slot in recurring_slots:
         if not isinstance(slot, dict):
-            continue
+            raise ValueError("Некорректный формат регулярного интервала.")
 
-        days = slot.get("days") or []
-        time_info = slot.get("time") or {}
+        if "day" in slot:
+            days = [slot["day"]]
+            start_value = slot.get("start_time")
+            end_value = slot.get("end_time")
 
-        if isinstance(days, str):
-            days = [days]
+        else:
+            days = slot.get("days") or []
+            time_info = slot.get("time") or {}
 
-        if not isinstance(days, list):
-            continue
+            if isinstance(days, str):
+                days = [days]
 
-        start = normalize_time(time_info.get("start_time"))
-        end = normalize_time(time_info.get("end_time"))
+            if not isinstance(days, list) or not isinstance(time_info, dict):
+                raise ValueError("Некорректный формат регулярного интервала.")
 
-        if not start or not end:
-            continue
+            start_value = time_info.get("start_time")
+            end_value = time_info.get("end_time")
 
-        # Интервал должен завершаться позже в тот же день.
-        if end <= start:
-            continue
+        start = normalize_time(start_value)
+        end = normalize_time(end_value)
+
+        if start is None or end is None:
+            raise ValueError(
+                "Не удалось распознать время регулярного интервала."
+            )
+
+        if start == end:
+            raise ValueError(
+                "Начало и окончание регулярного интервала не могут совпадать."
+            )
 
         for day in days:
             day_num = normalize_day(day)
 
             if day_num is None:
-                continue
+                raise ValueError(
+                    f"Некорректный день недели: {day}"
+                )
 
-            normalized_slots.append(
-                (day_num, start, end)
-            )
+            normalized_slots.append((day_num, start, end))
 
-    if not normalized_slots:
-        raise ValueError(
-            "Не удалось получить корректные регулярные интервалы. "
-            "Проверь формат дней и времени из результата LLM."
+    return normalized_slots
+
+
+def _insert_exceptions(
+    conn: psycopg.Connection,
+    user_id: int,
+    exceptions: list[dict],
+) -> int:
+    """Сохраняет исключения в рамках текущей транзакции."""
+
+    normalized = [
+        _normalize_exception(item)
+        for item in exceptions
+    ]
+
+    for is_free, start_dt, end_dt in normalized:
+        conn.execute(
+            """
+            DELETE FROM availability_exceptions
+            WHERE user_id = %s
+              AND start_datetime = %s
+              AND end_datetime = %s
+            """,
+            (user_id, start_dt, end_dt),
         )
+
+        conn.execute(
+            """
+            INSERT INTO availability_exceptions (
+                user_id,
+                is_free,
+                start_datetime,
+                end_datetime
+            )
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                user_id,
+                is_free,
+                start_dt,
+                end_dt,
+            ),
+        )
+
+    return len(normalized)
+
+
+def save_availability(
+    telegram_user_id: int,
+    username: Optional[str],
+    recurring_slots: list[dict] | None = None,
+    timezone: str = "Europe/Moscow",
+    exceptions: list[dict] | None = None,
+) -> int:
+    """
+    Сохраняет регулярную доступность и исключения пользователя.
+
+    При наличии новых регулярных интервалов заменяет старые глобальные.
+    Если регулярных интервалов нет, существующее расписание сохраняется.
+    Исключения добавляются отдельно.
+    Все изменения выполняются в одной транзакции.
+    """
+
+    recurring_slots = recurring_slots or []
+    exceptions = exceptions or []
+
+    normalized_slots = _normalize_recurring_slots(recurring_slots)
+
+    if not normalized_slots and not exceptions:
+        raise ValueError(
+            "В результате отсутствуют интервалы и исключения."
+        )
+
+    try:
+        ZoneInfo(timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(
+            f"Неизвестный часовой пояс: {timezone}"
+        ) from exc
 
     with get_connection() as conn:
         user_id = _ensure_user(
@@ -196,34 +392,45 @@ def save_availability(
             timezone,
         )
 
-        conn.execute(
-            """
-            DELETE FROM intervals
-            WHERE user_id = %s
-              AND group_id IS NULL
-            """,
-            (user_id,),
-        )
-
-        for day_num, start, end in normalized_slots:
+        if normalized_slots:
             conn.execute(
                 """
-                INSERT INTO intervals (
-                    user_id,
-                    group_id,
-                    day,
-                    start_time,
-                    end_time
-                )
-                VALUES (%s, NULL, %s, %s, %s)
+                DELETE FROM intervals
+                WHERE user_id = %s
+                  AND group_id IS NULL
                 """,
-                (user_id, day_num, start, end),
+                (user_id,),
+            )
+
+            for day_num, start, end in normalized_slots:
+                conn.execute(
+                    """
+                    INSERT INTO intervals (
+                        user_id,
+                        group_id,
+                        day,
+                        start_time,
+                        end_time
+                    )
+                    VALUES (%s, NULL, %s, %s, %s)
+                    """,
+                    (user_id, day_num, start, end),
+                )
+
+        exception_count = 0
+
+        if exceptions:
+            exception_count = _insert_exceptions(
+                conn,
+                user_id,
+                exceptions,
             )
 
     logger.info(
-        "Availability saved: telegram_user_id=%s, intervals=%d",
+        "Availability saved: telegram_user_id=%s, intervals=%d, exceptions=%d",
         telegram_user_id,
         len(normalized_slots),
+        exception_count,
     )
 
     return user_id
@@ -291,8 +498,6 @@ def get_intervals_by_usernames(
     range_end: Any = None,
 ) -> dict[str, Any]:
     """Получает расписания всех зарегистрированных участников."""
-
-    from datetime import datetime, timezone
 
     clean = list(dict.fromkeys(
         str(username).lstrip("@").strip().lower()
@@ -491,7 +696,6 @@ def get_intervals_by_usernames(
     }
 
 
-
 def healthcheck() -> bool:
     """Проверяет доступность PostgreSQL."""
 
@@ -499,6 +703,7 @@ def healthcheck() -> bool:
         with get_connection() as conn:
             conn.execute("SELECT 1")
         return True
+
     except Exception as exc:
         logger.error("DB healthcheck failed: %s", exc)
         return False
@@ -508,67 +713,102 @@ def create_meeting(
     creator_telegram_id: int,
     creator_username: str | None,
     participants: list[str],
-    start_datetime,
+    start_datetime: datetime,
     duration: int,
 ) -> dict:
     """
     Создаёт встречу и добавляет её участников.
-    Возвращает ID встречи и список приглашённых пользователей.
+
+    Часовой пояс существующего организатора сохраняется.
+    Для нового пользователя используется Europe/Moscow.
     """
 
-    usernames = list({
-        name.lstrip("@").strip().lower()
+    if not isinstance(start_datetime, datetime):
+        raise ValueError("Некорректная дата и время встречи.")
+
+    if not isinstance(duration, int) or isinstance(duration, bool) or duration <= 0:
+        raise ValueError("Длительность встречи должна быть положительным числом.")
+
+    usernames = list(dict.fromkeys(
+        str(name).lstrip("@").strip().lower()
         for name in participants
-        if name.strip()
-    })
+        if name is not None and str(name).strip()
+    ))
 
     if not usernames:
         raise ValueError("Список участников пуст.")
 
     with get_connection() as conn:
-        creator_id = _ensure_user(
-            conn,
-            creator_telegram_id,
-            creator_username,
-            "Europe/Moscow",
-        )
-
+        # Ищем организатора до создания, чтобы не перезаписать его timezone.
         creator = conn.execute(
             """
-            SELECT timezone
+            SELECT user_id, timezone
             FROM users
-            WHERE user_id = %s
+            WHERE telegram_user_id = %s
             """,
-            (creator_id,),
+            (creator_telegram_id,),
         ).fetchone()
 
-        from zoneinfo import ZoneInfo
-        if start_datetime.tzinfo is None:
-            start_datetime = start_datetime.replace(
-                tzinfo=ZoneInfo(creator["timezone"])
+        if creator is None:
+            creator_id = _ensure_user(
+                conn,
+                creator_telegram_id,
+                creator_username,
+                "Europe/Moscow",
             )
+            creator_timezone = "Europe/Moscow"
+        else:
+            creator_id = creator["user_id"]
+            creator_timezone = creator["timezone"] or "Europe/Moscow"
+
+            if creator_username:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET telegram_username = %s
+                    WHERE user_id = %s
+                    """,
+                    (creator_username, creator_id),
+                )
+
+        try:
+            creator_tz = ZoneInfo(creator_timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(
+                f"У организатора указан неизвестный часовой пояс: {creator_timezone}"
+            ) from exc
+
+        if start_datetime.tzinfo is None or start_datetime.utcoffset() is None:
+            start_datetime = start_datetime.replace(tzinfo=creator_tz)
 
         rows = conn.execute(
             """
-            SELECT user_id, telegram_user_id, telegram_username
+            SELECT
+                user_id,
+                telegram_user_id,
+                telegram_username
             FROM users
             WHERE LOWER(telegram_username) = ANY(%s)
             """,
             (usernames,),
         ).fetchall()
+
         found = {
             row["telegram_username"].lower(): row
             for row in rows
             if row["telegram_username"]
         }
-        if len(found) != len(usernames):
-            missing = set(usernames) - set(found)
+
+        missing = set(usernames) - set(found)
+
+        if missing:
             raise ValueError(
                 "Не зарегистрированы в боте: "
-                + ", ".join("@" + name for name in missing)
+                + ", ".join(
+                    "@" + name for name in sorted(missing)
+                )
             )
 
-        # Создаём встречу.
         meeting = conn.execute(
             """
             INSERT INTO meetings (
@@ -591,14 +831,15 @@ def create_meeting(
             INSERT INTO meeting_participants (
                 meeting_id,
                 user_id,
-                status
+                status,
+                is_required
             )
-            VALUES (%s, %s, 'accepted')
+            VALUES (%s, %s, 'accepted', TRUE)
+            ON CONFLICT (meeting_id, user_id) DO NOTHING
             """,
             (meeting_id, creator_id),
         )
 
-        # Добавляем остальных участников.
         invitees = []
 
         for user in found.values():
@@ -610,15 +851,34 @@ def create_meeting(
                 INSERT INTO meeting_participants (
                     meeting_id,
                     user_id,
-                    status
+                    status,
+                    is_required
                 )
-                VALUES (%s, %s, 'invited')
+                VALUES (%s, %s, 'invited', TRUE)
                 ON CONFLICT (meeting_id, user_id) DO NOTHING
                 """,
                 (meeting_id, user["user_id"]),
             )
 
             invitees.append(user)
+
+        # Если приглашённых нет, встреча сразу подтверждается.
+        if not invitees:
+            conn.execute(
+                """
+                UPDATE meetings
+                SET status = 'confirmed'
+                WHERE meeting_id = %s
+                """,
+                (meeting_id,),
+            )
+
+        logger.info(
+            "Meeting created: meeting_id=%s, creator=%s, invitees=%d",
+            meeting_id,
+            creator_telegram_id,
+            len(invitees),
+        )
 
         return {
             "meeting_id": meeting_id,
@@ -634,7 +894,13 @@ def respond_to_meeting_invitation(
 ) -> dict | None:
     """
     Сохраняет ответ участника.
-    response: accepted или declined.
+
+    response:
+        accepted — участник принимает приглашение;
+        declined — участник отклоняет приглашение.
+
+    После принятия всех обязательных приглашений встреча подтверждается.
+    При отказе обязательного участника встреча отменяется.
     """
 
     if response not in ("accepted", "declined"):
@@ -650,7 +916,13 @@ def respond_to_meeting_invitation(
               AND mp.meeting_id = %s
               AND u.telegram_user_id = %s
               AND mp.status = 'invited'
-            RETURNING mp.meeting_id
+              AND EXISTS (
+                  SELECT 1
+                  FROM meetings m
+                  WHERE m.meeting_id = mp.meeting_id
+                    AND m.status = 'proposed'
+              )
+            RETURNING mp.meeting_id, mp.is_required
             """,
             (response, meeting_id, telegram_user_id),
         ).fetchone()
@@ -675,7 +947,20 @@ def respond_to_meeting_invitation(
         if not meeting:
             return None
 
-        if response == "accepted":
+        if response == "declined" and result["is_required"]:
+            conn.execute(
+                """
+                UPDATE meetings
+                SET status = 'cancelled'
+                WHERE meeting_id = %s
+                  AND status = 'proposed'
+                """,
+                (meeting_id,),
+            )
+
+            meeting["status"] = "cancelled"
+
+        elif response == "accepted":
             remaining = conn.execute(
                 """
                 SELECT COUNT(*) AS count
@@ -697,7 +982,16 @@ def respond_to_meeting_invitation(
                     """,
                     (meeting_id,),
                 )
+
                 meeting["status"] = "confirmed"
+
+        logger.info(
+            "Meeting invitation response: meeting_id=%s, user=%s, response=%s, status=%s",
+            meeting_id,
+            telegram_user_id,
+            response,
+            meeting["status"],
+        )
 
         return {
             "meeting_id": meeting_id,
@@ -714,7 +1008,13 @@ def save_availability_exceptions(
 ) -> int:
     """Сохраняет разовые изменения доступности пользователя."""
 
-    normalized = []
+    if not exceptions:
+        return 0
+
+    normalized = [
+        _normalize_exception(item)
+        for item in exceptions
+    ]
 
     with get_connection() as conn:
         user = conn.execute(
@@ -733,72 +1033,18 @@ def save_availability_exceptions(
                 username,
                 "Europe/Moscow",
             )
-            timezone_name = "Europe/Moscow"
         else:
             user_id = user["user_id"]
-            timezone_name = user["timezone"] or "Europe/Moscow"
 
-        try:
-            user_tz = ZoneInfo(timezone_name)
-        except ZoneInfoNotFoundError:
-            user_tz = ZoneInfo("Europe/Moscow")
-
-        for item in exceptions:
-            if not isinstance(item, dict):
-                raise ValueError("Некорректный формат исключения.")
-
-            date_value = item.get("date")
-            time_value = item.get("time") or {}
-
-            if not date_value or not isinstance(time_value, dict):
-                raise ValueError(
-                    "Для исключения нужны конкретная дата и время."
+            if username:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET telegram_username = %s
+                    WHERE user_id = %s
+                    """,
+                    (username, user_id),
                 )
-
-            try:
-                exception_date = date.fromisoformat(str(date_value))
-            except ValueError as exc:
-                raise ValueError(
-                    "Дата должна иметь формат ГГГГ-ММ-ДД."
-                ) from exc
-
-            start_time = normalize_time(
-                time_value.get("start_time")
-            )
-            end_time = normalize_time(
-                time_value.get("end_time")
-            )
-
-            if (
-                start_time is None
-                or end_time is None
-                or end_time <= start_time
-            ):
-                raise ValueError(
-                    "Некорректный временной интервал исключения."
-                )
-
-            is_free = item.get("is_available")
-
-            if not isinstance(is_free, bool):
-                raise ValueError(
-                    "Не указано значение доступности исключения."
-                )
-
-            start_dt = datetime.combine(
-                exception_date,
-                start_time,
-                tzinfo=user_tz,
-            )
-            end_dt = datetime.combine(
-                exception_date,
-                end_time,
-                tzinfo=user_tz,
-            )
-
-            normalized.append(
-                (is_free, start_dt, end_dt)
-            )
 
         for is_free, start_dt, end_dt in normalized:
             conn.execute(
