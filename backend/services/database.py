@@ -1214,3 +1214,71 @@ def save_availability_exceptions(
                 exceptions,
                 user["timezone"],
             )
+
+
+
+def get_user_meetings(telegram_user_id: int):
+    """
+    Возвращает будущие встречи, в которых пользователь
+    является организатором или участником.
+    """
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    m.meeting_id,
+                    m.start_datetime,
+                    m.duration_minutes,
+                    m.status,
+
+                    creator.telegram_username
+                        AS organizer_username,
+
+                    COALESCE(
+                        (
+                            SELECT string_agg(
+                                COALESCE(
+                                    '@' || NULLIF(u.telegram_username, ''),
+                                    'Пользователь'
+                                ),
+                                ', '
+                                ORDER BY u.telegram_username
+                            )
+                            FROM meeting_participants AS mp
+                            JOIN users AS u
+                                ON u.user_id = mp.user_id
+                            WHERE
+                                mp.meeting_id = m.meeting_id
+                                AND mp.status != 'declined'
+                        ),
+                        'Нет участников'
+                    ) AS participants
+
+                FROM meetings AS m
+
+                JOIN users AS current_user
+                    ON current_user.telegram_user_id = %s
+
+                LEFT JOIN users AS creator
+                    ON creator.user_id = m.created_by
+
+                LEFT JOIN meeting_participants AS current_participant
+                    ON current_participant.meeting_id = m.meeting_id
+                    AND current_participant.user_id = current_user.user_id
+
+                WHERE
+                    m.status IN ('proposed', 'confirmed')
+                    AND m.start_datetime >= NOW()
+                    AND (
+                        m.created_by = current_user.user_id
+                        OR current_participant.user_id IS NOT NULL
+                    )
+
+                ORDER BY m.start_datetime ASC;
+                """,
+                (telegram_user_id,),
+            )
+
+            return cur.fetchall()

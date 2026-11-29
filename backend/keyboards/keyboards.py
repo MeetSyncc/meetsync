@@ -1,4 +1,3 @@
-
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -27,6 +26,7 @@ main_menu = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="Моя доступность")],
         [KeyboardButton(text="Найти время")],
+        [KeyboardButton(text="Просмотр запланированных встреч")],
         [KeyboardButton(text="Помощь")],
     ],
     resize_keyboard=True,
