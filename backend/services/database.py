@@ -253,6 +253,35 @@ def get_user_intervals(
         return list(rows)
 
 
+def get_existing_usernames(usernames: list[str]) -> set[str]:
+    """Возвращает username пользователей, зарегистрированных в MeetSync."""
+
+    clean = list({
+        str(username).lstrip("@").strip().lower()
+        for username in usernames
+        if str(username).strip()
+    })
+
+    if not clean:
+        return set()
+
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT LOWER(telegram_username) AS username
+            FROM users
+            WHERE LOWER(telegram_username) = ANY(%s)
+            """,
+            (clean,),
+        ).fetchall()
+
+    return {
+        row["username"]
+        for row in rows
+        if row["username"]
+    }
+
+
 def get_intervals_by_usernames(
     usernames: list[str],
     *,
@@ -261,15 +290,15 @@ def get_intervals_by_usernames(
     range_start: Any = None,
     range_end: Any = None,
 ) -> dict[str, Any]:
-    """Получает расписания участников и связанные с ними ограничения."""
+    """Получает расписания всех зарегистрированных участников."""
 
     from datetime import datetime, timezone
 
-    clean = list({
+    clean = list(dict.fromkeys(
         str(username).lstrip("@").strip().lower()
         for username in usernames
         if str(username).strip()
-    })
+    ))
 
     if not clean:
         return {
@@ -284,8 +313,7 @@ def get_intervals_by_usernames(
             SELECT
                 user_id,
                 lower(telegram_username) AS username,
-                timezone,
-                basic_privacy_type
+                timezone
             FROM users
             WHERE lower(telegram_username) = ANY(%s)
             """,
@@ -298,7 +326,9 @@ def get_intervals_by_usernames(
             if row["username"]
         }
 
-        participant_ids = [row["user_id"] for row in users]
+        participant_ids = [
+            row["user_id"] for row in users
+        ]
 
         initiator = None
 
@@ -324,132 +354,18 @@ def get_intervals_by_usernames(
                 (chat_id,),
             ).fetchone()
 
-        relation_rows = []
-        group_member_ids = set()
-
-        if participant_ids and initiator:
-            relation_rows = conn.execute(
-                """
-                SELECT user_id, target_id, relation_type
-                FROM user_relations
-                WHERE (user_id = %s AND target_id = ANY(%s))
-                   OR (target_id = %s AND user_id = ANY(%s))
-                """,
-                (
-                    initiator["user_id"],
-                    participant_ids,
-                    initiator["user_id"],
-                    participant_ids,
-                ),
-            ).fetchall()
-
-        if group:
-            memberships = conn.execute(
-                """
-                SELECT user_id
-                FROM group_memberships
-                WHERE group_id = %s
-                  AND status = 'active'
-                """,
-                (group["group_id"],),
-            ).fetchall()
-
-            group_member_ids = {
-                row["user_id"] for row in memberships
-            }
-
-        relations = {}
-
-        for row in relation_rows:
-            relations.setdefault(row["user_id"], []).append(
-                (row["target_id"], row["relation_type"])
-            )
-
-        allowed = {}
-        denied = []
-
-        for username in clean:
-            user = user_by_name.get(username)
-
-            if not user:
-                denied.append(username)
-                continue
-
-            user_id = user["user_id"]
-
-            if initiator and user_id == initiator["user_id"]:
-                allowed[username] = user
-                continue
-
-            linked = (
-                relations.get(initiator["user_id"], [])
-                if initiator else []
-            )
-
-            reverse = (
-                relations.get(user_id, [])
-                if initiator else []
-            )
-
-            blocked = (
-                any(
-                    target == user_id and kind == "blocked"
-                    for target, kind in linked
-                )
-                or any(
-                    target == initiator["user_id"] and kind == "blocked"
-                    for target, kind in reverse
-                )
-            ) if initiator else False
-
-            is_friend = (
-                any(
-                    target == initiator["user_id"] and kind == "friend"
-                    for target, kind in reverse
-                )
-            ) if initiator else False
-
-            same_group = bool(
-                group
-                and initiator
-                and user_id in group_member_ids
-                and initiator["user_id"] in group_member_ids
-            )
-
-            privacy = user["basic_privacy_type"]
-
-            can_view = (
-                not blocked
-                and privacy != "unavailable"
-                and (
-                    privacy == "open"
-                    or is_friend
-                    or same_group
-                )
-            )
-
-            if can_view:
-                allowed[username] = user
-            else:
-                denied.append(username)
-
         initiator_timezone = (
             initiator["timezone"]
-            if initiator
+            if initiator and initiator["timezone"]
             else "Europe/Moscow"
         )
 
-        if not allowed:
+        if not participant_ids:
             return {
                 "participants": {},
-                "access_denied": denied,
+                "access_denied": [],
                 "initiator_timezone": initiator_timezone,
             }
-
-        ids = [
-            user["user_id"]
-            for user in allowed.values()
-        ]
 
         if range_start is None:
             range_start = datetime.min.replace(
@@ -486,7 +402,7 @@ def get_intervals_by_usernames(
             ORDER BY user_id, day, start_time
             """,
             (
-                ids,
+                participant_ids,
                 group["group_id"] if group else None,
                 group["group_id"] if group else None,
             ),
@@ -506,7 +422,7 @@ def get_intervals_by_usernames(
             ORDER BY user_id, start_datetime
             """,
             (
-                ids,
+                participant_ids,
                 range_end,
                 range_start,
             ),
@@ -532,7 +448,7 @@ def get_intervals_by_usernames(
             ORDER BY mp.user_id, m.start_datetime
             """,
             (
-                ids,
+                participant_ids,
                 range_end,
                 range_start,
             ),
@@ -540,13 +456,17 @@ def get_intervals_by_usernames(
 
     result = {}
 
-    for username, user in allowed.items():
+    for username in clean:
+        user = user_by_name.get(username)
+
+        if not user:
+            continue
+
         user_id = user["user_id"]
 
         result[username] = {
             "user_id": user_id,
             "timezone": user["timezone"],
-            "basic_privacy_type": user["basic_privacy_type"],
             "intervals": [
                 dict(row)
                 for row in interval_rows
@@ -566,9 +486,10 @@ def get_intervals_by_usernames(
 
     return {
         "participants": result,
-        "access_denied": denied,
+        "access_denied": [],
         "initiator_timezone": initiator_timezone,
     }
+
 
 
 def healthcheck() -> bool:

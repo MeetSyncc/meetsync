@@ -206,13 +206,6 @@ async def validate_and_search(
         )
         return
 
-    except PermissionError:
-        await message.answer(
-            "Не удалось проверить расписание: у одного или нескольких "
-            "участников нет доступа к просмотру."
-        )
-        return
-
     except Exception:
         logger.exception("Availability search failed")
         await message.answer(

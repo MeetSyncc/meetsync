@@ -1,6 +1,8 @@
-
 import re
+import asyncio
+import logging
 
+from services.database import get_existing_usernames
 from aiogram import Router, F
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -21,7 +23,7 @@ from services.meeting import (
 )
 
 router = Router()
-
+logger = logging.getLogger(__name__)
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -64,50 +66,72 @@ async def find_time_start(message: Message, state: FSMContext):
 @router.message(Meeting.waiting_participants)
 async def save_participants(message: Message, state: FSMContext):
     if not message.text:
-        await message.answer("Отправь имена участников текстом.")
+        await message.answer("Отправь Telegram username текстом.")
         return
 
-    # Разделяем только по запятым и точкам с запятой.
-    # Пробелы внутри ФИО сохраняются.
     raw_names = re.split(r"[,;]+", message.text)
 
     names = []
     seen = set()
 
     for item in raw_names:
-        name = item.strip()
+        username = item.strip().lstrip("@").strip().lower()
 
-        if not name:
+        if not username:
             continue
 
-        name = name.lstrip("@").strip()
+        if not re.fullmatch(r"[a-z0-9_]{5,32}", username):
+            await message.answer(
+                f"Некорректный Telegram username: @{username}.\n"
+                "Проверь написание и попробуй ещё раз."
+            )
+            return
 
-        if not name:
-            continue
-
-        normalized = name.casefold()
-
-        if normalized not in seen:
-            names.append(name)
-            seen.add(normalized)
+        if username not in seen:
+            names.append(username)
+            seen.add(username)
 
     if not names:
-        await message.answer(
-            "Не удалось распознать участников. "
-            "Введи имена через запятую."
-        )
+        await message.answer("Введи хотя бы один Telegram username.")
         return
 
     if len(names) > 20:
         await message.answer("Можно добавить не больше 20 участников.")
         return
 
+    try:
+        existing_users = await asyncio.to_thread(
+            get_existing_usernames,
+            names,
+        )
+    except Exception:
+        logger.exception("User existence check failed")
+        await message.answer(
+            "Не удалось проверить пользователей в базе данных. "
+            "Попробуй ещё раз."
+        )
+        return
+
+    missing_users = [
+        username for username in names
+        if username not in existing_users
+    ]
+
+    if missing_users:
+        await message.answer(
+            "Следующие пользователи не найдены в MeetSync:\n"
+            + "\n".join("• @" + username for username in missing_users)
+            + "\n\nПроверь username или попроси пользователей "
+              "зарегистрироваться в боте."
+        )
+        return
+
     await state.update_data(participants=names)
     await state.set_state(Meeting.waiting_date)
 
     await message.answer(
-        "Участники добавлены:\n"
-        + "\n".join("• " + name for name in names)
+        "Участники найдены и добавлены:\n"
+        + "\n".join("• @" + name for name in names)
         + "\n\nНа какие дни искать время?",
         reply_markup=date_keyboard,
     )
