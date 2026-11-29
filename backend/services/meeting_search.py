@@ -114,6 +114,10 @@ def _subtract_intervals(
 
     return result
 
+def _parse_time(value: str | time) -> time:
+    if isinstance(value, time):
+        return value
+    return time.fromisoformat(str(value))
 
 def _intersect_intervals(
     first: list[tuple[datetime, datetime]],

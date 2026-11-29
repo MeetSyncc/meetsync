@@ -1,7 +1,6 @@
 """Работа с PostgreSQL: пользователи, доступность, приватность и встречи."""
 
 from __future__ import annotations
-
 import logging
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
@@ -10,7 +9,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
 from psycopg.rows import dict_row
-
 from config import DATABASE_URL
 
 
@@ -1213,6 +1211,7 @@ def save_availability_exceptions(
                 exceptions,
                 user["timezone"],
             )
+
 
 
 
