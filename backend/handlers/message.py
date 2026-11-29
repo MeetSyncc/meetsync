@@ -1,10 +1,16 @@
 
+"""Обработчики главного меню и поиска встреч."""
+
 import re
+import asyncio
+import logging
 
 from aiogram import Router, F
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
+
+from services.database import get_existing_usernames
 
 from states.state import Meeting
 from keyboards.keyboards import (
@@ -13,6 +19,7 @@ from keyboards.keyboards import (
     date_keyboard,
     confirm_keyboard,
 )
+
 from services.meeting import (
     parse_date_period,
     validate_date_period,
@@ -20,14 +27,18 @@ from services.meeting import (
     validate_and_search,
 )
 
+
 router = Router()
+logger = logging.getLogger(__name__)
 
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
+
     await message.answer(
-        "Привет! Я MeetSync. Помогу найти общее свободное время для встречи.",
+        "Привет! Я MeetSync. "
+        "Помогу найти общее свободное время для встречи.",
         reply_markup=main_menu,
     )
 
@@ -36,6 +47,7 @@ async def start(message: Message, state: FSMContext):
 @router.message(F.text == "Помощь")
 async def help_command(message: Message, state: FSMContext):
     await state.clear()
+
     await message.answer(
         "«Моя доступность» — настройка расписания.\n"
         "«Найти время» — создание встречи.\n"
@@ -47,105 +59,177 @@ async def help_command(message: Message, state: FSMContext):
 @router.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Действие отменено.", reply_markup=main_menu)
+
+    await message.answer(
+        "Действие отменено.",
+        reply_markup=main_menu,
+    )
 
 
 @router.message(F.text == "Найти время")
-async def find_time_start(message: Message, state: FSMContext):
+async def find_time_start(
+    message: Message,
+    state: FSMContext,
+):
     await state.clear()
     await state.set_state(Meeting.waiting_participants)
+
     await message.answer(
-        "Давай подберём время. Выбери способ добавления участников.\n"
+        "Давай подберём время. "
+        "Выбери способ добавления участников.\n"
         "Указывай Telegram username через @.",
         reply_markup=participants_keyboard,
     )
 
 
 @router.message(Meeting.waiting_participants)
-async def save_participants(message: Message, state: FSMContext):
+async def save_participants(
+    message: Message,
+    state: FSMContext,
+):
     if not message.text:
-        await message.answer("Отправь имена участников текстом.")
+        await message.answer(
+            "Отправь Telegram username текстом."
+        )
         return
 
-    # Разделяем только по запятым и точкам с запятой.
-    # Пробелы внутри ФИО сохраняются.
     raw_names = re.split(r"[,;]+", message.text)
 
     names = []
     seen = set()
 
     for item in raw_names:
-        name = item.strip()
+        username = (
+            item.strip()
+            .lstrip("@")
+            .strip()
+            .lower()
+        )
 
-        if not name:
+        if not username:
             continue
 
-        name = name.lstrip("@").strip()
+        if not re.fullmatch(r"[a-z0-9_]{5,32}", username):
+            await message.answer(
+                f"Некорректный Telegram username: @{username}.\n"
+                "Проверь написание и попробуй ещё раз."
+            )
+            return
 
-        if not name:
-            continue
-
-        normalized = name.casefold()
-
-        if normalized not in seen:
-            names.append(name)
-            seen.add(normalized)
+        if username not in seen:
+            names.append(username)
+            seen.add(username)
 
     if not names:
         await message.answer(
-            "Не удалось распознать участников. "
-            "Введи имена через запятую."
+            "Введи хотя бы один Telegram username."
         )
         return
 
     if len(names) > 20:
-        await message.answer("Можно добавить не больше 20 участников.")
+        await message.answer(
+            "Можно добавить не больше 20 участников."
+        )
         return
 
-    await state.update_data(participants=names)
+    try:
+        # Проверяем всех пользователей одним запросом к БД.
+        existing_users = await asyncio.to_thread(
+            get_existing_usernames,
+            names,
+        )
+
+    except Exception:
+        logger.exception("User existence check failed")
+
+        await message.answer(
+            "Не удалось проверить пользователей в базе данных. "
+            "Попробуй ещё раз."
+        )
+        return
+
+    missing_users = [
+        username
+        for username in names
+        if username not in existing_users
+    ]
+
+    if missing_users:
+        await message.answer(
+            "Следующие пользователи не найдены в MeetSync:\n"
+            + "\n".join(
+                "• @" + username
+                for username in missing_users
+            )
+            + "\n\nПроверь username или попроси пользователей "
+              "зарегистрироваться в боте."
+        )
+        return
+
+    await state.update_data(
+        participants=names
+    )
+
     await state.set_state(Meeting.waiting_date)
 
     await message.answer(
-        "Участники добавлены:\n"
-        + "\n".join("• " + name for name in names)
+        "Участники найдены и добавлены:\n"
+        + "\n".join(
+            "• @" + name
+            for name in names
+        )
         + "\n\nНа какие дни искать время?",
         reply_markup=date_keyboard,
     )
 
 
 @router.message(Meeting.waiting_date)
-async def manual_date(message: Message, state: FSMContext):
-    parsed = parse_date_period(message.text or "")
+async def manual_date(
+    message: Message,
+    state: FSMContext,
+):
+    text = (message.text or "").strip()
+
+    parsed = parse_date_period(text)
 
     if not parsed:
         await message.answer(
-            "Введи дату ДД.ММ или период ДД.ММ-ДД.ММ, "
+            "Введи дату или период в формате ДД.ММ-ДД.ММ, "
             "например 10.11-15.11."
         )
         return
 
     start, end = parsed
-    error = validate_date_period(start, end)
 
-    if error:
+    valid, error = validate_date_period(start, end)
+
+    if not valid:
         await message.answer(error)
         return
 
     await state.update_data(
+        date_period=text,
         date_start=start.isoformat(),
         date_end=end.isoformat(),
     )
+
     await state.set_state(Meeting.confirming_date)
 
     await message.answer(
-        f"Ищем с {start:%d.%m.%Y} по {end:%d.%m.%Y}. Верно?",
+        f"Ищем с {start:%d.%m.%Y} "
+        f"по {end:%d.%m.%Y}. Верно?",
         reply_markup=confirm_keyboard("date"),
     )
 
 
 @router.message(Meeting.waiting_custom_time)
-async def manual_time(message: Message, state: FSMContext):
-    parsed = parse_time_period(message.text or "")
+async def manual_time(
+    message: Message,
+    state: FSMContext,
+):
+    text = (message.text or "").strip()
+
+    parsed = parse_time_period(text)
 
     if not parsed:
         await message.answer(
@@ -156,30 +240,49 @@ async def manual_time(message: Message, state: FSMContext):
 
     start, end = parsed
 
+    normalized_period = (
+        f"{start.strftime('%H:%M')}-"
+        f"{end.strftime('%H:%M')}"
+    )
+
     await state.update_data(
+        time_period=normalized_period,
         time_start=start.strftime("%H:%M"),
         time_end=end.strftime("%H:%M"),
         time_label="свой период",
     )
+
     await state.set_state(Meeting.confirming_time)
 
     await message.answer(
-        f"Ищем время с {start:%H:%M} до {end:%H:%M}. Верно?",
+        f"Ищем время с {start:%H:%M} "
+        f"до {end:%H:%M}. Верно?",
         reply_markup=confirm_keyboard("time"),
     )
 
 
 @router.message(Meeting.waiting_custom_duration)
-async def custom_duration(message: Message, state: FSMContext):
+async def custom_duration(
+    message: Message,
+    state: FSMContext,
+):
     value = (message.text or "").strip()
 
-    if not value.isdigit() or not 1 <= int(value) <= 1440:
+    if (
+        not value.isdigit()
+        or not 1 <= int(value) <= 1440
+    ):
         await message.answer(
             "Введи целое число минут от 1 до 1440."
         )
         return
 
-    await validate_and_search(message, state, int(value))
+    await validate_and_search(
+        message,
+        state,
+        int(value),
+        initiator_telegram_user_id=message.from_user.id,
+    )
 
 
 @router.message(StateFilter(None))

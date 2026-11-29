@@ -1,16 +1,14 @@
+"""Обработчики inline-кнопок."""
+
 import asyncio
 import logging
+from datetime import date, datetime, time, timedelta
 
+from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
-
-from datetime import date, time, timedelta, datetime
-
-from aiogram import Router, F
-from services.database import respond_to_meeting_invitation
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
-from states.state import Meeting
 from keyboards.keyboards import (
     main_menu,
     time_keyboard,
@@ -18,17 +16,24 @@ from keyboards.keyboards import (
     confirm_keyboard,
     slots_keyboard,
 )
+from services.database import respond_to_meeting_invitation
 from services.meeting import (
     validate_date_period,
     validate_and_search,
     send_invitations,
 )
+from states.state import Meeting
+
 
 router = Router()
 logger = logging.getLogger(__name__)
 
+
 @router.callback_query(F.data == "cancel")
-async def cancel_callback(callback: CallbackQuery, state: FSMContext):
+async def cancel_callback(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.clear()
     await callback.message.answer(
@@ -55,8 +60,8 @@ async def contacts(callback: CallbackQuery):
 async def manual_participants(callback: CallbackQuery):
     await callback.answer()
     await callback.message.answer(
-        "Введи имена участников через запятую, "
-        "например: Alex Smith, Maria Ivanova."
+        "Введи Telegram username участников через запятую, "
+        "например: @alex_smith, @maria_ivanova."
     )
 
 
@@ -64,7 +69,10 @@ async def manual_participants(callback: CallbackQuery):
     Meeting.waiting_date,
     F.data.startswith("date:"),
 )
-async def choose_date(callback: CallbackQuery, state: FSMContext):
+async def choose_date(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
 
     today = date.today()
@@ -78,20 +86,17 @@ async def choose_date(callback: CallbackQuery, state: FSMContext):
 
     if choice == "today":
         start = end = today
-
     elif choice == "tomorrow":
         start = end = today + timedelta(days=1)
-
     elif choice == "week":
         start = today
         end = today + timedelta(days=6 - today.weekday())
-
     else:
         return
 
-    error = validate_date_period(start, end)
+    valid, error = validate_date_period(start, end)
 
-    if error:
+    if not valid:
         await callback.message.answer(error)
         return
 
@@ -111,7 +116,10 @@ async def choose_date(callback: CallbackQuery, state: FSMContext):
     Meeting.confirming_date,
     F.data == "date:confirm",
 )
-async def confirm_date(callback: CallbackQuery, state: FSMContext):
+async def confirm_date(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_time_choice)
 
@@ -125,7 +133,10 @@ async def confirm_date(callback: CallbackQuery, state: FSMContext):
     Meeting.confirming_date,
     F.data == "date:change",
 )
-async def change_date(callback: CallbackQuery, state: FSMContext):
+async def change_date(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_date)
 
@@ -138,7 +149,10 @@ async def change_date(callback: CallbackQuery, state: FSMContext):
     Meeting.waiting_time_choice,
     F.data.startswith("time:"),
 )
-async def choose_time(callback: CallbackQuery, state: FSMContext):
+async def choose_time(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
 
     choice = callback.data.split(":")[1]
@@ -146,8 +160,7 @@ async def choose_time(callback: CallbackQuery, state: FSMContext):
     if choice == "custom":
         await state.set_state(Meeting.waiting_custom_time)
         await callback.message.answer(
-            "Введи интервал ЧЧ:ММ-ЧЧ:ММ, "
-            "например 14:00-18:00."
+            "Введи интервал ЧЧ:ММ-ЧЧ:ММ, например 14:00-18:00."
         )
         return
 
@@ -180,7 +193,10 @@ async def choose_time(callback: CallbackQuery, state: FSMContext):
     Meeting.confirming_time,
     F.data == "time:confirm",
 )
-async def confirm_time(callback: CallbackQuery, state: FSMContext):
+async def confirm_time(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_duration_choice)
 
@@ -194,7 +210,10 @@ async def confirm_time(callback: CallbackQuery, state: FSMContext):
     Meeting.confirming_time,
     F.data == "time:change",
 )
-async def change_time(callback: CallbackQuery, state: FSMContext):
+async def change_time(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_custom_time)
 
@@ -207,7 +226,10 @@ async def change_time(callback: CallbackQuery, state: FSMContext):
     Meeting.waiting_duration_choice,
     F.data.startswith("duration:"),
 )
-async def choose_duration(callback: CallbackQuery, state: FSMContext):
+async def choose_duration(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
 
     value = callback.data.split(":")[1]
@@ -224,15 +246,18 @@ async def choose_duration(callback: CallbackQuery, state: FSMContext):
         return
 
     await validate_and_search(
-    callback.message,
-    state,
-    int(value),
-    initiator_telegram_user_id=callback.from_user.id,
-)
+        callback.message,
+        state,
+        int(value),
+        initiator_telegram_user_id=callback.from_user.id,
+    )
 
 
 @router.callback_query(F.data == "notfound:period")
-async def extend_period(callback: CallbackQuery, state: FSMContext):
+async def extend_period(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_date)
 
@@ -242,7 +267,10 @@ async def extend_period(callback: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data == "notfound:duration")
-async def shorter_duration(callback: CallbackQuery, state: FSMContext):
+async def shorter_duration(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_duration_choice)
 
@@ -253,17 +281,23 @@ async def shorter_duration(callback: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data == "notfound:participants")
-async def edit_participants(callback: CallbackQuery, state: FSMContext):
+async def edit_participants(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_participants)
 
     await callback.message.answer(
-        "Введи участников заново через запятую."
+        "Введи Telegram username участников заново через запятую."
     )
 
 
 @router.callback_query(F.data == "fix:time")
-async def fix_time(callback: CallbackQuery, state: FSMContext):
+async def fix_time(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_custom_time)
 
@@ -273,7 +307,10 @@ async def fix_time(callback: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data == "fix:duration")
-async def fix_duration(callback: CallbackQuery, state: FSMContext):
+async def fix_duration(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
     await state.set_state(Meeting.waiting_duration_choice)
 
@@ -287,7 +324,10 @@ async def fix_duration(callback: CallbackQuery, state: FSMContext):
     Meeting.choosing_slot,
     F.data.startswith("slot:"),
 )
-async def choose_slot(callback: CallbackQuery, state: FSMContext):
+async def choose_slot(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
 
     try:
@@ -318,7 +358,11 @@ async def choose_slot(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         return
 
-    if end <= start:
+    if (
+        start.tzinfo is None
+        or end.tzinfo is None
+        or end <= start
+    ):
         await callback.message.answer(
             "Время выбранного варианта некорректно. Начни поиск заново."
         )
@@ -339,7 +383,10 @@ async def choose_slot(callback: CallbackQuery, state: FSMContext):
     Meeting.confirming_invitation,
     F.data == "invite:back",
 )
-async def back_to_slots(callback: CallbackQuery, state: FSMContext):
+async def back_to_slots(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
 
     data = await state.get_data()
@@ -365,7 +412,10 @@ async def back_to_slots(callback: CallbackQuery, state: FSMContext):
     Meeting.confirming_invitation,
     F.data == "invite:send",
 )
-async def send_invites(callback: CallbackQuery, state: FSMContext):
+async def send_invites(
+    callback: CallbackQuery,
+    state: FSMContext,
+):
     await callback.answer()
 
     data = await state.get_data()
@@ -376,6 +426,8 @@ async def send_invites(callback: CallbackQuery, state: FSMContext):
         )
         await state.set_state(Meeting.choosing_slot)
         return
+
+    data["chat_id"] = callback.message.chat.id
 
     try:
         result = await send_invitations(
@@ -392,9 +444,7 @@ async def send_invites(callback: CallbackQuery, state: FSMContext):
         return
 
     if not result:
-        await callback.message.answer(
-            "Не удалось создать встречу."
-        )
+        await callback.message.answer("Не удалось создать встречу.")
         return
 
     sent_count = len(result["sent"])
@@ -411,8 +461,11 @@ async def send_invites(callback: CallbackQuery, state: FSMContext):
     await state.clear()
 
 
-@router.callback_query(F.data.startswith("meeting:accept:"))
-async def accept_meeting(callback: CallbackQuery):
+async def _handle_invitation_response(
+    callback: CallbackQuery,
+    accepted: bool,
+):
+    """Обрабатывает принятие или отклонение приглашения."""
     try:
         meeting_id = int(callback.data.split(":")[2])
 
@@ -420,11 +473,18 @@ async def accept_meeting(callback: CallbackQuery):
             respond_to_meeting_invitation,
             meeting_id,
             callback.from_user.id,
-            "accepted",
+            accepted,
         )
 
+    except (ValueError, IndexError):
+        await callback.answer(
+            "Некорректный номер встречи.",
+            show_alert=True,
+        )
+        return
+
     except Exception:
-        logger.exception("Ошибка принятия приглашения")
+        logger.exception("Ошибка обработки ответа на приглашение")
         await callback.answer(
             "Не удалось обработать ответ.",
             show_alert=True,
@@ -433,89 +493,75 @@ async def accept_meeting(callback: CallbackQuery):
 
     if not result:
         await callback.answer(
-            "Приглашение не найдено или ответ уже отправлен.",
+            "Приглашение не найдено.",
             show_alert=True,
         )
         return
 
-    await callback.answer("Участие подтверждено!")
+    if not result.get("updated"):
+        await callback.answer(
+            "Ответ на это приглашение уже обработан.",
+            show_alert=True,
+        )
+        return
 
-    await callback.message.edit_reply_markup(
-        reply_markup=None
+    await callback.answer(
+        "Участие подтверждено!" if accepted else "Приглашение отклонено."
     )
 
-    await callback.message.answer(
-        "✅ Ты принял приглашение на встречу."
-    )
+    await callback.message.edit_reply_markup(reply_markup=None)
 
-    try:
-        if result["status"] == "confirmed":
-            text = (
-                "🎉 Все участники приняли приглашение!\n"
-                f"Встреча №{meeting_id} подтверждена."
-            )
-        else:
-            text = (
-                f"✅ Участник @{callback.from_user.username or 'пользователь'} "
-                f"принял приглашение на встречу №{meeting_id}."
-            )
-
-        await callback.bot.send_message(
-            result["creator_telegram_id"],
-            text,
+    if accepted:
+        await callback.message.answer(
+            "Ты принял приглашение на встречу."
+        )
+    else:
+        await callback.message.answer(
+            "Ты отклонил приглашение."
         )
 
-    except TelegramAPIError:
-        logger.exception(
-            "Не удалось уведомить организатора о принятии приглашения"
-        )
+    creator_telegram_id = result.get("creator_telegram_id")
+
+    if creator_telegram_id:
+        try:
+            if result["status"] == "confirmed":
+                text = (
+                    "Все участники приняли приглашение!\n"
+                    f"Встреча №{meeting_id} подтверждена."
+                )
+            elif result["status"] == "cancelled":
+                text = (
+                    f"Участник @{callback.from_user.username or 'пользователь'} "
+                    f"отклонил обязательное приглашение. "
+                    f"Встреча №{meeting_id} отменена."
+                )
+            elif accepted:
+                text = (
+                    f"Участник @{callback.from_user.username or 'пользователь'} "
+                    f"принял приглашение на встречу №{meeting_id}."
+                )
+            else:
+                text = (
+                    f"Участник @{callback.from_user.username or 'пользователь'} "
+                    f"отклонил приглашение на встречу №{meeting_id}."
+                )
+
+            await callback.bot.send_message(
+                creator_telegram_id,
+                text,
+            )
+
+        except TelegramAPIError:
+            logger.exception(
+                "Не удалось уведомить организатора о статусе приглашения"
+            )
+
+
+@router.callback_query(F.data.startswith("meeting:accept:"))
+async def accept_meeting(callback: CallbackQuery):
+    await _handle_invitation_response(callback, True)
 
 
 @router.callback_query(F.data.startswith("meeting:decline:"))
 async def decline_meeting(callback: CallbackQuery):
-    try:
-        meeting_id = int(callback.data.split(":")[2])
-
-        result = await asyncio.to_thread(
-            respond_to_meeting_invitation,
-            meeting_id,
-            callback.from_user.id,
-            "declined",
-        )
-
-    except Exception:
-        logger.exception("Ошибка отклонения приглашения")
-        await callback.answer(
-            "Не удалось обработать ответ.",
-            show_alert=True,
-        )
-        return
-
-    if not result:
-        await callback.answer(
-            "Приглашение не найдено или ответ уже отправлен.",
-            show_alert=True,
-        )
-        return
-
-    await callback.answer("Приглашение отклонено.")
-
-    await callback.message.edit_reply_markup(
-        reply_markup=None
-    )
-
-    await callback.message.answer(
-        "❌ Ты отклонил приглашение."
-    )
-
-    try:
-        await callback.bot.send_message(
-            result["creator_telegram_id"],
-            f"❌ Участник @{callback.from_user.username or 'пользователь'} "
-            f"отклонил приглашение на встречу №{meeting_id}.",
-        )
-
-    except TelegramAPIError:
-        logger.exception(
-            "Не удалось уведомить организатора об отказе"
-        )
+    await _handle_invitation_response(callback, False)
