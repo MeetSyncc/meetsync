@@ -1057,7 +1057,6 @@ def create_meeting(
                 "creator_user_id": creator["user_id"],
             }
 
-
 def respond_to_meeting_invitation(
     meeting_id: int,
     telegram_user_id: int,
