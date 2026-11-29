@@ -860,119 +860,7 @@ def get_intervals_by_usernames(
                     "meetings": meetings_by_user[user_id],
                 }
 
-        if range_end is None:
-            range_end = datetime.max.replace(
-                tzinfo=timezone.utc
-            )
-
-        interval_rows = conn.execute(
-            """
-            SELECT
-                user_id,
-                day,
-                start_time::text AS start_time,
-                end_time::text AS end_time,
-                group_id
-            FROM intervals
-            WHERE user_id = ANY(%s)
-              AND (
-                    group_id IS NULL
-                    OR (
-                        group_id = %s
-                        AND user_id IN (
-                            SELECT user_id
-                            FROM group_memberships
-                            WHERE group_id = %s
-                              AND status = 'active'
-                        )
-                    )
-              )
-            ORDER BY user_id, day, start_time
-            """,
-            (
-                ids,
-                group["group_id"] if group else None,
-                group["group_id"] if group else None,
-            ),
-        ).fetchall()
-
-        exception_rows = conn.execute(
-            """
-            SELECT
-                user_id,
-                is_free,
-                start_datetime,
-                end_datetime
-            FROM availability_exceptions
-            WHERE user_id = ANY(%s)
-              AND start_datetime < %s
-              AND end_datetime > %s
-            ORDER BY user_id, start_datetime
-            """,
-            (
-                ids,
-                range_end,
-                range_start,
-            ),
-        ).fetchall()
-
-        meeting_rows = conn.execute(
-            """
-            SELECT
-                mp.user_id,
-                m.start_datetime,
-                m.start_datetime
-                    + make_interval(mins => m.duration_minutes)
-                    AS end_datetime
-            FROM meeting_participants mp
-            JOIN meetings m
-                ON m.meeting_id = mp.meeting_id
-            WHERE mp.user_id = ANY(%s)
-              AND mp.status <> 'declined'
-              AND m.status = 'confirmed'
-              AND m.start_datetime < %s
-              AND m.start_datetime
-                    + make_interval(mins => m.duration_minutes) > %s
-            ORDER BY mp.user_id, m.start_datetime
-            """,
-            (
-                ids,
-                range_end,
-                range_start,
-            ),
-        ).fetchall()
-
-    result = {}
-
-    for username, user in allowed.items():
-        user_id = user["user_id"]
-
-        result[username] = {
-            "user_id": user_id,
-            "timezone": user["timezone"],
-            "basic_privacy_type": user["basic_privacy_type"],
-            "intervals": [
-                dict(row)
-                for row in interval_rows
-                if row["user_id"] == user_id
-            ],
-            "exceptions": [
-                dict(row)
-                for row in exception_rows
-                if row["user_id"] == user_id
-            ],
-            "meetings": [
-                dict(row)
-                for row in meeting_rows
-                if row["user_id"] == user_id
-            ],
-        }
-
-    return {
-        "participants": result,
-        "access_denied": denied,
-        "initiator_timezone": initiator_timezone,
-    }
+    return result
 
 
 def healthcheck() -> bool:
@@ -1167,7 +1055,6 @@ def create_meeting(
                 "creator_user_id": creator["user_id"],
             }
 
-
 def respond_to_meeting_invitation(
     meeting_id: int,
     telegram_user_id: int,
@@ -1324,3 +1211,72 @@ def save_availability_exceptions(
                 exceptions,
                 user["timezone"],
             )
+
+
+
+
+def get_user_meetings(telegram_user_id: int):
+    """
+    Возвращает будущие встречи, в которых пользователь
+    является организатором или участником.
+    """
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    m.meeting_id,
+                    m.start_datetime,
+                    m.duration_minutes,
+                    m.status,
+
+                    creator.telegram_username
+                        AS organizer_username,
+
+                    COALESCE(
+                        (
+                            SELECT string_agg(
+                                COALESCE(
+                                    '@' || NULLIF(u.telegram_username, ''),
+                                    'Пользователь'
+                                ),
+                                ', '
+                                ORDER BY u.telegram_username
+                            )
+                            FROM meeting_participants AS mp
+                            JOIN users AS u
+                                ON u.user_id = mp.user_id
+                            WHERE
+                                mp.meeting_id = m.meeting_id
+                                AND mp.status != 'declined'
+                        ),
+                        'Нет участников'
+                    ) AS participants
+
+                FROM meetings AS m
+
+                JOIN users AS current_user
+                    ON current_user.telegram_user_id = %s
+
+                LEFT JOIN users AS creator
+                    ON creator.user_id = m.created_by
+
+                LEFT JOIN meeting_participants AS current_participant
+                    ON current_participant.meeting_id = m.meeting_id
+                    AND current_participant.user_id = current_user.user_id
+
+                WHERE
+                    m.status IN ('proposed', 'confirmed')
+                    AND m.start_datetime >= NOW()
+                    AND (
+                        m.created_by = current_user.user_id
+                        OR current_participant.user_id IS NOT NULL
+                    )
+
+                ORDER BY m.start_datetime ASC;
+                """,
+                (telegram_user_id,),
+            )
+
+            return cur.fetchall()

@@ -10,7 +10,10 @@ from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
-from services.database import get_existing_usernames
+from services.database import (
+    get_existing_usernames,
+    get_user_meetings,
+)
 
 from states.state import Meeting
 from keyboards.keyboards import (
@@ -51,6 +54,7 @@ async def help_command(message: Message, state: FSMContext):
     await message.answer(
         "«Моя доступность» — настройка расписания.\n"
         "«Найти время» — создание встречи.\n"
+        "«Просмотр запланированных встреч» — список твоих встреч.\n"
         "Для отмены отправь /cancel.",
         reply_markup=main_menu,
     )
@@ -62,6 +66,76 @@ async def cancel(message: Message, state: FSMContext):
 
     await message.answer(
         "Действие отменено.",
+        reply_markup=main_menu,
+    )
+
+@router.message(F.text == "Просмотр запланированных встреч")
+async def show_planned_meetings(
+    message: Message,
+    state: FSMContext,
+):
+    await state.clear()
+
+    try:
+        meetings = await asyncio.to_thread(
+            get_user_meetings,
+            message.from_user.id,
+        )
+
+    except Exception:
+        logger.exception("Failed to load user meetings")
+
+        await message.answer(
+            "Не удалось загрузить запланированные встречи. "
+            "Попробуй ещё раз.",
+            reply_markup=main_menu,
+        )
+        return
+
+    if not meetings:
+        await message.answer(
+            "Запланированных встреч нет.",
+            reply_markup=main_menu,
+        )
+        return
+
+    status_labels = {
+        "proposed": "Ожидает подтверждения",
+        "confirmed": "Подтверждена",
+    }
+
+    result = ["Твои запланированные встречи:\n"]
+
+    for index, meeting in enumerate(meetings, start=1):
+        start = meeting["start_datetime"]
+
+        date_label = start.strftime("%d.%m.%Y")
+        time_label = start.strftime("%H:%M")
+
+        organizer = meeting["organizer_username"]
+
+        if organizer:
+            organizer = f"@{organizer}"
+        else:
+            organizer = "Не указан"
+
+        status = status_labels.get(
+            meeting["status"],
+            meeting["status"],
+        )
+
+        result.append(
+            f"{index}. Встреча №{meeting['meeting_id']}\n"
+            f"Дата: {date_label}\n"
+            f"Время: {time_label}\n"
+            f"Продолжительность: {meeting['duration_minutes']} мин.\n"
+            f"Организатор: {organizer}\n"
+            f"Статус: {status}\n"
+            f"Участники: {meeting['participants']}\n"
+        )
+
+    await message.answer(
+        "\n".join(result),
         reply_markup=main_menu,
     )
 
