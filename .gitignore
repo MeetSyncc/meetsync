@@ -45,8 +45,9 @@ htmlcov/
 # AI Agent configuration and local docs (not part of the package)
 .agents/
 AGENTS.md
-scripts/demo_parser.py
 specs/
+docs/
+tests/
 
 # IDE
 .idea/

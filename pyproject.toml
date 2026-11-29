@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meetsync-llm"
+version = "0.1.0"
+description = "MeetSync LLM integration module"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "groq>=1.0.0",
+    "pydantic>=2.0.0,<3.0.0",
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.8.0",
+    "basedpyright>=1.20.0",
+    "vulture>=2.14",
+    "deptry>=0.20.0",
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["meetsync_llm*"]
+exclude = ["tests*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]
+
+[tool.basedpyright]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+include = ["meetsync_llm", "tests"]
+exclude = ["**/__pycache__", ".venv"]
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["."]
+reportArgumentType = "none"
+reportAssignmentType = "none"
+reportAttributeAccessIssue = "none"
+reportPrivateUsage = "none"
+reportCallIssue = "none"
+
+[tool.deptry]
+optional_dependencies_dev_groups = ["dev"]
+
+[tool.deptry.per_rule_ignores]
+DEP002 = ["tzdata"]
