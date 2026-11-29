@@ -1,4 +1,6 @@
 
+"""Обработчики настройки доступности через LLM."""
+
 import asyncio
 import logging
 
@@ -19,6 +21,7 @@ from services.llm_service import (
     get_availability_preview,
 )
 from states.availability import Availability
+
 
 logger = logging.getLogger(__name__)
 router = Router(name="availability")
@@ -227,6 +230,11 @@ async def process_availability_text(
             "Попробуй ручной ввод или отправь /cancel."
         )
         return
+
+    logger.warning(
+        "Unknown availability parsing status: %s",
+        result.status,
+    )
 
     await message.answer(
         "Получен неизвестный статус разбора расписания. "

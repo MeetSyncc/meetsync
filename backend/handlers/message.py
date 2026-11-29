@@ -1,14 +1,16 @@
 
+"""Обработчики главного меню и поиска встреч."""
+
 import re
 import asyncio
 import logging
-
-from services.database import get_existing_usernames
 
 from aiogram import Router, F
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
+
+from services.database import get_existing_usernames
 
 from states.state import Meeting
 from keyboards.keyboards import (
@@ -24,6 +26,7 @@ from services.meeting import (
     parse_time_period,
     validate_and_search,
 )
+
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -90,10 +93,7 @@ async def save_participants(
         )
         return
 
-    raw_names = re.split(
-        r"[,;]+",
-        message.text,
-    )
+    raw_names = re.split(r"[,;]+", message.text)
 
     names = []
     seen = set()
@@ -109,10 +109,7 @@ async def save_participants(
         if not username:
             continue
 
-        if not re.fullmatch(
-            r"[a-z0-9_]{5,32}",
-            username,
-        ):
+        if not re.fullmatch(r"[a-z0-9_]{5,32}", username):
             await message.answer(
                 f"Некорректный Telegram username: @{username}.\n"
                 "Проверь написание и попробуй ещё раз."
@@ -136,15 +133,14 @@ async def save_participants(
         return
 
     try:
+        # Проверяем всех пользователей одним запросом к БД.
         existing_users = await asyncio.to_thread(
             get_existing_usernames,
             names,
         )
 
     except Exception:
-        logger.exception(
-            "User existence check failed"
-        )
+        logger.exception("User existence check failed")
 
         await message.answer(
             "Не удалось проверить пользователей в базе данных. "
@@ -174,9 +170,7 @@ async def save_participants(
         participants=names
     )
 
-    await state.set_state(
-        Meeting.waiting_date
-    )
+    await state.set_state(Meeting.waiting_date)
 
     await message.answer(
         "Участники найдены и добавлены:\n"
@@ -194,36 +188,32 @@ async def manual_date(
     message: Message,
     state: FSMContext,
 ):
-    parsed = parse_date_period(
-        message.text or ""
-    )
+    text = (message.text or "").strip()
+
+    parsed = parse_date_period(text)
 
     if not parsed:
         await message.answer(
-            "Введи дату ДД.ММ или период ДД.ММ-ДД.ММ, "
+            "Введи дату или период в формате ДД.ММ-ДД.ММ, "
             "например 10.11-15.11."
         )
         return
 
     start, end = parsed
 
-    error = validate_date_period(
-        start,
-        end,
-    )
+    valid, error = validate_date_period(start, end)
 
-    if error:
+    if not valid:
         await message.answer(error)
         return
 
     await state.update_data(
+        date_period=text,
         date_start=start.isoformat(),
         date_end=end.isoformat(),
     )
 
-    await state.set_state(
-        Meeting.confirming_date
-    )
+    await state.set_state(Meeting.confirming_date)
 
     await message.answer(
         f"Ищем с {start:%d.%m.%Y} "
@@ -237,9 +227,9 @@ async def manual_time(
     message: Message,
     state: FSMContext,
 ):
-    parsed = parse_time_period(
-        message.text or ""
-    )
+    text = (message.text or "").strip()
+
+    parsed = parse_time_period(text)
 
     if not parsed:
         await message.answer(
@@ -250,15 +240,19 @@ async def manual_time(
 
     start, end = parsed
 
+    normalized_period = (
+        f"{start.strftime('%H:%M')}-"
+        f"{end.strftime('%H:%M')}"
+    )
+
     await state.update_data(
+        time_period=normalized_period,
         time_start=start.strftime("%H:%M"),
         time_end=end.strftime("%H:%M"),
         time_label="свой период",
     )
 
-    await state.set_state(
-        Meeting.confirming_time
-    )
+    await state.set_state(Meeting.confirming_time)
 
     await message.answer(
         f"Ищем время с {start:%H:%M} "
@@ -287,6 +281,7 @@ async def custom_duration(
         message,
         state,
         int(value),
+        initiator_telegram_user_id=message.from_user.id,
     )
 
 

@@ -1,6 +1,5 @@
 
-"""
-Поиск общих свободных слотов с учётом часовых поясов,
+"""Поиск общих свободных слотов с учётом часовых поясов,
 регулярной доступности, исключений и существующих встреч.
 """
 
@@ -14,45 +13,48 @@ from services.database import get_intervals_by_usernames
 
 
 class AvailabilityDataMissingError(Exception):
-    """Нет данных о доступности одного или нескольких участников."""
+    """У одного или нескольких участников нет данных о доступности."""
 
     def __init__(self, usernames: list[str]):
         self.usernames = usernames
         super().__init__(
-            "Не хватает данных о доступности участников."
+            "Нет данных о доступности: " + ", ".join(usernames)
         )
 
 
-def _parse_date(value: str | date) -> date:
+def _parse_date(value: Any) -> date:
+    """Преобразует значение в date."""
     if isinstance(value, datetime):
         return value.date()
 
     if isinstance(value, date):
         return value
 
-    return date.fromisoformat(value)
+    return date.fromisoformat(str(value))
 
 
-def _parse_time(value: str | time) -> time:
+def _parse_time(value: Any) -> time:
+    """Преобразует значение в time."""
     if isinstance(value, time):
-        return value
+        return value.replace(tzinfo=None)
 
     return time.fromisoformat(str(value))
 
 
 def _get_timezone(value: str | None) -> ZoneInfo:
+    """Возвращает часовой пояс участника."""
     try:
         return ZoneInfo(value or "Europe/Moscow")
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, TypeError):
         return ZoneInfo("Europe/Moscow")
 
 
-def _to_utc(
-    value: datetime,
-    tz: ZoneInfo,
-) -> datetime:
+def _to_utc(value: datetime) -> datetime:
+    """Переводит datetime в UTC после проверки часового пояса."""
     if value.tzinfo is None or value.utcoffset() is None:
-        value = value.replace(tzinfo=tz)
+        raise ValueError(
+            "Дата и время должны содержать часовой пояс"
+        )
 
     return value.astimezone(timezone.utc)
 
@@ -60,43 +62,55 @@ def _to_utc(
 def _merge_intervals(
     intervals: list[tuple[datetime, datetime]],
 ) -> list[tuple[datetime, datetime]]:
+    """Объединяет пересекающиеся и соприкасающиеся интервалы."""
     if not intervals:
         return []
 
-    intervals = sorted(intervals)
-    result = [intervals[0]]
+    intervals = sorted(intervals, key=lambda item: item[0])
+    merged = [intervals[0]]
 
     for start, end in intervals[1:]:
-        last_start, last_end = result[-1]
+        previous_start, previous_end = merged[-1]
 
-        if start <= last_end:
-            result[-1] = (
-                last_start,
-                max(last_end, end),
+        if start <= previous_end:
+            merged[-1] = (
+                previous_start,
+                max(previous_end, end),
             )
         else:
-            result.append((start, end))
+            merged.append((start, end))
 
-    return result
+    return merged
 
 
-def _subtract_interval(
-    intervals: list[tuple[datetime, datetime]],
-    busy_start: datetime,
-    busy_end: datetime,
+def _subtract_intervals(
+    base_intervals: list[tuple[datetime, datetime]],
+    busy_intervals: list[tuple[datetime, datetime]],
 ) -> list[tuple[datetime, datetime]]:
-    result = []
+    """Вычитает занятые интервалы из свободных."""
+    result = list(base_intervals)
 
-    for start, end in intervals:
-        if busy_end <= start or busy_start >= end:
-            result.append((start, end))
-            continue
+    for busy_start, busy_end in _merge_intervals(busy_intervals):
+        new_result = []
 
-        if start < busy_start:
-            result.append((start, busy_start))
+        for free_start, free_end in result:
+            if (
+                busy_end <= free_start
+                or busy_start >= free_end
+            ):
+                new_result.append((free_start, free_end))
+                continue
 
-        if busy_end < end:
-            result.append((busy_end, end))
+            if free_start < busy_start:
+                new_result.append((free_start, busy_start))
+
+            if busy_end < free_end:
+                new_result.append((busy_end, free_end))
+
+        result = new_result
+
+        if not result:
+            break
 
     return result
 
@@ -105,403 +119,367 @@ def _intersect_intervals(
     first: list[tuple[datetime, datetime]],
     second: list[tuple[datetime, datetime]],
 ) -> list[tuple[datetime, datetime]]:
+    """Находит пересечение двух наборов интервалов."""
+    first = _merge_intervals(first)
+    second = _merge_intervals(second)
+
     result = []
+    i = 0
+    j = 0
 
-    for first_start, first_end in first:
-        for second_start, second_end in second:
-            start = max(first_start, second_start)
-            end = min(first_end, second_end)
+    while i < len(first) and j < len(second):
+        start = max(first[i][0], second[j][0])
+        end = min(first[i][1], second[j][1])
 
-            if start < end:
-                result.append((start, end))
+        if start < end:
+            result.append((start, end))
+
+        if first[i][1] < second[j][1]:
+            i += 1
+        else:
+            j += 1
 
     return _merge_intervals(result)
 
 
 def _get_search_windows(
-    date_start: date,
-    date_end: date,
-    time_start: time,
-    time_end: time,
-    tz: ZoneInfo,
+    start_date: date,
+    end_date: date,
+    start_time: time,
+    end_time: time,
+    timezone_name: str,
 ) -> list[tuple[datetime, datetime]]:
-    """
-    Формирует временные окна поиска в часовом поясе инициатора.
-
-    Если время окончания меньше времени начала,
-    окно продолжается на следующие сутки.
-    """
-
+    """Создаёт временные окна поиска в UTC."""
+    user_timezone = _get_timezone(timezone_name)
     windows = []
-    current = date_start
 
-    while current <= date_end:
-        start = datetime.combine(
-            current,
-            time_start,
-            tzinfo=tz,
+    current_date = start_date
+
+    while current_date <= end_date:
+        local_start = datetime.combine(
+            current_date,
+            start_time,
+            tzinfo=user_timezone,
+        )
+        local_end = datetime.combine(
+            current_date,
+            end_time,
+            tzinfo=user_timezone,
         )
 
-        end_date = current
+        if local_end <= local_start:
+            local_end += timedelta(days=1)
 
-        if time_end < time_start:
-            end_date += timedelta(days=1)
-
-        end = datetime.combine(
-            end_date,
-            time_end,
-            tzinfo=tz,
-        )
-
-        start_utc = start.astimezone(timezone.utc)
-        end_utc = end.astimezone(timezone.utc)
+        start_utc = _to_utc(local_start)
+        end_utc = _to_utc(local_end)
 
         if start_utc < end_utc:
             windows.append((start_utc, end_utc))
 
-        current += timedelta(days=1)
+        current_date += timedelta(days=1)
 
     return _merge_intervals(windows)
 
 
 def _has_availability_data(
-    user_data: dict[str, Any],
+    participant: dict[str, Any],
 ) -> bool:
-    """Проверяет, указал ли пользователь хотя бы один период доступности."""
-
-    if user_data.get("intervals"):
-        return True
-
-    return any(
-        item.get("is_free")
-        for item in user_data.get("exceptions", [])
+    """Проверяет, есть ли у участника хотя бы один источник данных."""
+    return bool(
+        participant.get("intervals")
+        or participant.get("exceptions")
     )
 
 
 def _get_participant_availability(
-    user_data: dict[str, Any],
-    search_start: datetime,
-    search_end: datetime,
+    participant: dict[str, Any],
+    search_windows: list[tuple[datetime, datetime]],
+    range_start: datetime,
+    range_end: datetime,
 ) -> list[tuple[datetime, datetime]]:
     """
-    Формирует доступность одного участника.
+    Формирует свободные интервалы участника.
 
     Учитывает:
     - регулярные интервалы;
     - ночные интервалы;
-    - разовые периоды свободы;
-    - разовые периоды занятости;
+    - свободные исключения;
+    - занятые исключения;
     - подтверждённые встречи.
     """
+    user_timezone = _get_timezone(participant.get("timezone"))
 
-    tz = _get_timezone(
-        user_data.get("timezone")
-    )
+    recurring_intervals = []
 
-    # Формируем регулярные интервалы
-    # в часовом поясе участника.
-    intervals = []
+    current_date = range_start.astimezone(user_timezone).date()
+    last_date = range_end.astimezone(user_timezone).date()
 
-    local_start = (
-        search_start - timedelta(days=1)
-    ).astimezone(tz).date()
+    # Дополнительный день нужен для интервалов,
+    # начинающихся накануне и заканчивающихся после полуночи.
+    current_date -= timedelta(days=1)
 
-    local_end = (
-        search_end + timedelta(days=1)
-    ).astimezone(tz).date()
+    while current_date <= last_date:
+        weekday = current_date.isoweekday()
 
-    current = local_start
+        for item in participant.get("intervals", []):
+            try:
+                item_day = int(item["day"])
+                if item_day != weekday:
+                    continue
 
-    while current <= local_end:
-        for item in user_data.get("intervals", []):
-            if int(item["day"]) != current.isoweekday():
-                continue
+                start_time = _parse_time(item["start_time"])
+                end_time = _parse_time(item["end_time"])
 
-            start_time = _parse_time(
-                item["start_time"]
-            )
-
-            end_time = _parse_time(
-                item["end_time"]
-            )
-
-            # Начало интервала приходится на текущий день.
-            start = datetime.combine(
-                current,
-                start_time,
-                tzinfo=tz,
-            )
-
-            # Если окончание раньше начала,
-            # переносим окончание на следующие сутки.
-            end_date = current
-
-            if end_time < start_time:
-                end_date += timedelta(days=1)
-
-            end = datetime.combine(
-                end_date,
-                end_time,
-                tzinfo=tz,
-            )
-
-            # Только после формирования обеих локальных
-            # дат переводим их в UTC.
-            start_utc = start.astimezone(timezone.utc)
-            end_utc = end.astimezone(timezone.utc)
-
-            if start_utc < end_utc:
-                intervals.append(
-                    (start_utc, end_utc)
+                local_start = datetime.combine(
+                    current_date,
+                    start_time,
+                    tzinfo=user_timezone,
+                )
+                local_end = datetime.combine(
+                    current_date,
+                    end_time,
+                    tzinfo=user_timezone,
                 )
 
-        current += timedelta(days=1)
+                if end_time < start_time:
+                    local_end += timedelta(days=1)
 
-    intervals = _merge_intervals(intervals)
+                start_utc = _to_utc(local_start)
+                end_utc = _to_utc(local_end)
 
-    # Добавляем разовые периоды, когда участник свободен.
+                if end_utc <= range_start or start_utc >= range_end:
+                    continue
+
+                recurring_intervals.append((
+                    max(start_utc, range_start),
+                    min(end_utc, range_end),
+                ))
+
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        current_date += timedelta(days=1)
+
+    free_intervals = _merge_intervals(recurring_intervals)
+
+    # Свободные исключения добавляются к регулярному расписанию.
     free_exceptions = []
+    busy_exceptions = []
 
-    for item in user_data.get("exceptions", []):
-        if not item["is_free"]:
+    for item in participant.get("exceptions", []):
+        try:
+            start = _to_utc(item["start_datetime"])
+            end = _to_utc(item["end_datetime"])
+
+            start = max(start, range_start)
+            end = min(end, range_end)
+
+            if start >= end:
+                continue
+
+            if item["is_free"]:
+                free_exceptions.append((start, end))
+            else:
+                busy_exceptions.append((start, end))
+
+        except (KeyError, TypeError, ValueError):
             continue
 
-        start = _to_utc(
-            item["start_datetime"],
-            tz,
-        )
-
-        end = _to_utc(
-            item["end_datetime"],
-            tz,
-        )
-
-        if start < end:
-            free_exceptions.append((start, end))
-
-    intervals = _merge_intervals(
-        intervals + free_exceptions
+    free_intervals = _merge_intervals(
+        free_intervals + free_exceptions
     )
 
-    # Убираем разовые периоды занятости.
-    for item in user_data.get("exceptions", []):
-        if item["is_free"]:
+    # Подтверждённые встречи всегда исключаются из свободного времени.
+    busy_meetings = []
+
+    for meeting in participant.get("meetings", []):
+        try:
+            start = _to_utc(meeting["start_datetime"])
+            duration = int(meeting["duration_minutes"])
+
+            if duration <= 0:
+                continue
+
+            end = start + timedelta(minutes=duration)
+
+            start = max(start, range_start)
+            end = min(end, range_end)
+
+            if start < end:
+                busy_meetings.append((start, end))
+
+        except (KeyError, TypeError, ValueError):
             continue
 
-        start = _to_utc(
-            item["start_datetime"],
-            tz,
-        )
+    busy_intervals = _merge_intervals(
+        busy_exceptions + busy_meetings
+    )
 
-        end = _to_utc(
-            item["end_datetime"],
-            tz,
-        )
+    free_intervals = _subtract_intervals(
+        free_intervals,
+        busy_intervals,
+    )
 
-        intervals = _subtract_interval(
-            intervals,
-            start,
-            end,
-        )
-
-    # Убираем время подтверждённых встреч.
-    for item in user_data.get("meetings", []):
-        start = _to_utc(
-            item["start_datetime"],
-            tz,
-        )
-
-        end = _to_utc(
-            item["end_datetime"],
-            tz,
-        )
-
-        intervals = _subtract_interval(
-            intervals,
-            start,
-            end,
-        )
-
-    return intervals
+    return _intersect_intervals(
+        free_intervals,
+        search_windows,
+    )
 
 
 def find_common_times(
-    meeting_data: dict[str, Any],
-) -> list[dict[str, str]]:
+    usernames: list[str],
+    start_date: date,
+    end_date: date,
+    start_time: time,
+    end_time: time,
+    duration: int,
+    initiator_telegram_user_id: int | None = None,
+    chat_id: int | None = None,
+    max_results: int = 5,
+) -> list[dict[str, Any]]:
     """
-    Ищет до пяти общих слотов заданной длительности.
+    Находит общие свободные слоты участников.
 
-    Учитывает часовые пояса, регулярные интервалы,
-    исключения и подтверждённые встречи.
-
-    Возвращает слоты с часовым поясом инициатора.
+    Результат возвращается в часовом поясе инициатора.
     """
+    if not usernames:
+        raise ValueError("Список участников пуст")
 
-    participants = list({
-        str(p).lstrip("@").strip().lower()
-        for p in meeting_data.get("participants") or []
-        if str(p).strip()
-    })
+    if (
+        not isinstance(duration, int)
+        or isinstance(duration, bool)
+        or duration <= 0
+    ):
+        raise ValueError("Некорректная продолжительность встречи")
 
-    if not participants:
-        return []
+    if (
+        not isinstance(max_results, int)
+        or isinstance(max_results, bool)
+        or max_results <= 0
+    ):
+        raise ValueError("max_results должен быть положительным числом")
 
-    duration = int(
-        meeting_data.get("duration") or 60
-    )
+    if end_date < start_date:
+        raise ValueError("Дата окончания раньше даты начала")
 
-    if duration < 1 or duration > 1440:
-        raise ValueError(
-            "Некорректная длительность встречи."
-        )
+    if start_time == end_time:
+        raise ValueError("Начало и конец временного окна совпадают")
 
-    date_start = _parse_date(
-        meeting_data["date_start"]
-    )
-
-    date_end = _parse_date(
-        meeting_data["date_end"]
-    )
-
-    if date_end < date_start:
-        return []
-
-    time_start = _parse_time(
-        meeting_data.get("time_start", "00:00")
-    )
-
-    time_end = _parse_time(
-        meeting_data.get("time_end", "23:59")
-    )
-
-    # Получаем данные участников.
-    # Добавляем запас по датам для учёта часовых поясов
-    # и ночных интервалов.
     data = get_intervals_by_usernames(
-        participants,
-        initiator_telegram_user_id=meeting_data.get(
-            "initiator_telegram_user_id"
-        ),
-        chat_id=meeting_data.get("chat_id"),
+        usernames,
+        initiator_telegram_user_id=initiator_telegram_user_id,
+        chat_id=chat_id,
         range_start=datetime.combine(
-            date_start - timedelta(days=2),
+            start_date - timedelta(days=1),
             time.min,
             tzinfo=timezone.utc,
         ),
         range_end=datetime.combine(
-            date_end + timedelta(days=3),
+            end_date + timedelta(days=2),
             time.min,
             tzinfo=timezone.utc,
         ),
     )
 
-    access_denied = data.get(
-        "access_denied",
-        [],
-    )
+    participants = data.get("participants", {})
+    access_denied = data.get("access_denied", [])
 
     if access_denied:
         raise PermissionError(
-            "Нет доступа к расписанию участников: "
-            f"{access_denied}"
+            "Нет доступа к расписанию пользователей: "
+            + ", ".join(access_denied)
         )
 
-    participants_data = data.get(
-        "participants",
-        {},
-    )
+    normalized_usernames = list(dict.fromkeys(
+        str(username).strip().lstrip("@").lower()
+        for username in usernames
+    ))
 
-    # Проверяем наличие данных у каждого участника.
-    missing_availability = []
+    missing = [
+        username
+        for username in normalized_usernames
+        if username not in participants
+    ]
 
-    for username in participants:
-        participant = participants_data.get(username)
-
-        if participant is None:
-            missing_availability.append(username)
-            continue
-
-        if not _has_availability_data(participant):
-            missing_availability.append(username)
-
-    if missing_availability:
-        raise AvailabilityDataMissingError(
-            missing_availability
+    if missing:
+        raise ValueError(
+            "Не найдены пользователи в базе данных: "
+            + ", ".join(missing)
         )
 
-    # Введённое время считается временем инициатора.
-    initiator_tz = _get_timezone(
-        data.get("initiator_timezone")
+    no_availability = [
+        username
+        for username in normalized_usernames
+        if not _has_availability_data(participants[username])
+    ]
+
+    if no_availability:
+        raise AvailabilityDataMissingError(no_availability)
+
+    initiator_timezone_name = data.get(
+        "initiator_timezone",
+        "Europe/Moscow",
     )
+    initiator_timezone = _get_timezone(initiator_timezone_name)
 
     search_windows = _get_search_windows(
-        date_start,
-        date_end,
-        time_start,
-        time_end,
-        initiator_tz,
+        start_date,
+        end_date,
+        start_time,
+        end_time,
+        initiator_timezone_name,
     )
 
     if not search_windows:
         return []
 
-    search_start = search_windows[0][0]
-    search_end = search_windows[-1][1]
+    range_start = search_windows[0][0]
+    range_end = search_windows[-1][1]
 
-    # Получаем скорректированную доступность каждого участника.
-    common = None
+    common_intervals = None
 
-    for username in participants:
-        availability = _get_participant_availability(
-            participants_data[username],
-            search_start,
-            search_end,
+    for username in normalized_usernames:
+        participant = participants[username]
+
+        participant_intervals = _get_participant_availability(
+            participant,
+            search_windows,
+            range_start,
+            range_end,
         )
 
-        common = (
-            availability
-            if common is None
-            else _intersect_intervals(
-                common,
-                availability,
+        if common_intervals is None:
+            common_intervals = participant_intervals
+        else:
+            common_intervals = _intersect_intervals(
+                common_intervals,
+                participant_intervals,
             )
-        )
 
-        if not common:
+        if not common_intervals:
             return []
 
-    # Ограничиваем пересечение выбранными датами и временем.
-    common = _intersect_intervals(
-        common,
-        search_windows,
-    )
-
-    # Формируем слоты заданной длительности.
+    required_duration = timedelta(minutes=duration)
     results = []
 
-    for start, end in common:
-        slot_start = start
+    for interval_start, interval_end in common_intervals or []:
+        current_start = interval_start
 
         while (
-            slot_start + timedelta(minutes=duration) <= end
-            and len(results) < 5
+            current_start + required_duration <= interval_end
+            and len(results) < max_results
         ):
-            slot_end = (
-                slot_start + timedelta(minutes=duration)
-            )
+            current_end = current_start + required_duration
 
             results.append({
-                "start": slot_start.astimezone(
-                    initiator_tz
-                ).isoformat(),
-                "end": slot_end.astimezone(
-                    initiator_tz
-                ).isoformat(),
+                "start": current_start.astimezone(initiator_timezone),
+                "end": current_end.astimezone(initiator_timezone),
+                "duration": duration,
             })
 
-            slot_start = slot_end
+            current_start = current_end
 
-        if len(results) >= 5:
+        if len(results) >= max_results:
             break
 
     return results
