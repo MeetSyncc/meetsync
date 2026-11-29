@@ -1256,21 +1256,21 @@ def get_user_meetings(telegram_user_id: int):
 
                 FROM meetings AS m
 
-                JOIN users AS current_user
-                    ON current_user.telegram_user_id = %s
+                JOIN users AS cu
+                    ON cu.telegram_user_id = %s
 
                 LEFT JOIN users AS creator
                     ON creator.user_id = m.created_by
 
                 LEFT JOIN meeting_participants AS current_participant
                     ON current_participant.meeting_id = m.meeting_id
-                    AND current_participant.user_id = current_user.user_id
+                    AND current_participant.user_id = cu.user_id
 
                 WHERE
                     m.status IN ('proposed', 'confirmed')
                     AND m.start_datetime >= NOW()
                     AND (
-                        m.created_by = current_user.user_id
+                        m.created_by = cu.user_id
                         OR current_participant.user_id IS NOT NULL
                     )
 
